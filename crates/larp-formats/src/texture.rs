@@ -903,6 +903,20 @@ impl Layout {
         let slab = u64::from(m.pitch) * u64::from(m.rows) * u64::from(self.block[2]) * n as u64;
 
         if let Some(tail) = m.tail {
+            // A one-element tail needs no run list, thread-local borrow or row loop.
+            if m.width == 1 && m.height == 1 && depth == 1 {
+                let (s, inner) = self.split(first);
+                let base = if self.thick {
+                    m.offset + u64::from(s) * slab
+                } else {
+                    u64::from(s) * self.slice_size + m.offset
+                } as usize;
+                let offset = table.axes[0][tail.x as usize] as usize
+                    | table.axes[1][tail.y as usize] as usize
+                    | table.axes[2][tail.z as usize + inner as usize] as usize;
+                copy_run::<DETILE>(src, dst, base + offset, 0, n);
+                return Ok(());
+            }
             // Mip tails always lie inside a single block of `block_bytes`.
             // As on main: the column runs are the same on every row and
             // slice (column bits never overlap the row and depth bits they
@@ -1817,6 +1831,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn single_element_tail_copies_only_the_selected_element() {
+        let mut exercised = 0;
+        for swizzle in [
+            Swizzle::SW_256B_S,
+            Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+        ] {
+            for n in [1u32, 2, 4, 8, 16] {
+                for (dimension, shape) in [
+                    (Dimension::Tex2d, [32, 32, 3]),
+                    (Dimension::Tex3d, [32, 32, 8]),
+                ] {
+                    let layout = Layout::new(&desc(dimension, shape, 6, n, 1, swizzle)).unwrap();
+                    let mip = 5;
+                    let m = &layout.mips[mip as usize];
+                    if m.tail.is_none() || m.width != 1 || m.height != 1 || m.depth != 1 {
+                        continue;
+                    }
+                    exercised += 1;
+                    let slices = if dimension == Dimension::Tex3d { 1 } else { layout.slices };
+                    let n = n as usize;
+                    let mut tiled = vec![0u8; layout.size as usize];
+                    fill_pattern(&mut tiled, 0xC0FFEE);
+                    for slice in 0..slices {
+                        let offset = layout.offset(mip, 0, 0, slice).unwrap() as usize;
+                        let mut linear = vec![0xA5; n + 7];
+                        layout.detile(&tiled, mip, slice, &mut linear, n + 3, n + 7).unwrap();
+                        assert_eq!(&linear[..n], &tiled[offset..offset + n]);
+                        assert_eq!(&linear[n..], &[0xA5; 7]);
+                        let mut expected = vec![0x5A; tiled.len()];
+                        expected[offset..offset + n].copy_from_slice(&linear[..n]);
+                        let mut actual = vec![0x5A; tiled.len()];
+                        layout.tile(&mut actual, mip, slice, &linear, n + 3, n + 7).unwrap();
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
+        assert!(exercised > 0, "test must enter the single-element tail path");
     }
 
     #[test]
