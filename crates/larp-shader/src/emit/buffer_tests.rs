@@ -463,6 +463,17 @@ mod gpu {
     /// read zeros (the table's descriptor is the raw view at heap slot 0),
     /// but the table of strides, which holds `typed`'s.
     fn run(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>) -> Result<Vec<u32>, String> {
+        run_with_timestamps(host, shader, cases, typed, None)
+    }
+
+    /// Optional per-dispatch GPU timestamps for the manual benchmark only.
+    fn run_with_timestamps(
+        host: &Host,
+        shader: &HostShader,
+        cases: &[[u32; 4]],
+        typed: Option<Typed>,
+        timings_us: Option<&mut Vec<f64>>,
+    ) -> Result<Vec<u32>, String> {
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
         let n = cases.len() as u64;
@@ -581,6 +592,30 @@ mod gpu {
                     }
                 }
             }
+            let stamps = if timings_us.is_some() {
+                let count = u32::try_from(n.checked_mul(2).ok_or("timestamp count overflow")?)
+                    .map_err(|_| "timestamp count overflow")?;
+                if count == 0 {
+                    return Err("no timestamp cases".to_owned());
+                }
+                let mut queries: Option<ID3D12QueryHeap> = None;
+                device.CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: count,
+                        NodeMask: 0,
+                    },
+                    &mut queries,
+                ).map_err(|e| e.to_string())?;
+                let readback = buffer(device, u64::from(count) * 8, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                let frequency = queue.GetTimestampFrequency().map_err(|e| e.to_string())?;
+                if frequency == 0 {
+                    return Err("zero timestamp frequency".to_owned());
+                }
+                Some((queries.ok_or("no query heap")?, readback, count, frequency))
+            } else {
+                None
+            };
             let dwords = shader.user_data_dwords().max(1) as usize;
             for (i, case) in cases.iter().enumerate() {
                 let mut ud = vec![0u32; dwords];
@@ -593,7 +628,13 @@ mod gpu {
                     };
                 }
                 list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+                if let Some((queries, ..)) = &stamps {
+                    list.EndQuery(queries, D3D12_QUERY_TYPE_TIMESTAMP, 2 * i as u32);
+                }
                 list.Dispatch(1, 1, 1);
+                if let Some((queries, ..)) = &stamps {
+                    list.EndQuery(queries, D3D12_QUERY_TYPE_TIMESTAMP, 2 * i as u32 + 1);
+                }
                 list.ResourceBarrier(&[transition(
                     &target,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -605,6 +646,9 @@ mod gpu {
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 )]);
+            }
+            if let Some((queries, readback, count, _)) = &stamps {
+                list.ResolveQueryData(queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, *count, readback, 0);
             }
             list.Close().map_err(|e| e.to_string())?;
             queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
@@ -624,6 +668,16 @@ mod gpu {
             back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             let out = std::slice::from_raw_parts(p.cast::<u32>(), cases.len()).to_vec();
             back.Unmap(0, None);
+            if let (Some(timings), Some((_, readback, count, frequency))) = (timings_us, &stamps) {
+                let mut p = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                let ticks = std::slice::from_raw_parts(p.cast::<u64>(), *count as usize);
+                let values: Option<Vec<f64>> = ticks.chunks_exact(2)
+                    .map(|pair| pair[1].checked_sub(pair[0]).map(|dt| dt as f64 * 1_000_000.0 / *frequency as f64))
+                    .collect();
+                readback.Unmap(0, None);
+                *timings = values.ok_or("nonmonotonic GPU timestamps")?;
+            }
             Ok(out)
         }
     }
@@ -1105,6 +1159,66 @@ mod gpu {
                                 "{backend} combined mask={mask} ({a:#010x}, {b:#010x}): fast={g1:#010x}, base={g0:#010x}"
                             );
                         }
+                    }
+                }
+            }
+        }
+
+        /// One-thread dependent ALU chain, not a graphics or throughput
+        /// benchmark. Dispatch/timestamp overhead remains in the timings.
+        /// Every readback is checked against mask 0.
+        #[test]
+        #[ignore = "manual NVIDIA hardware timestamp benchmark"]
+        fn benchmark_host_float_dispatch_latency() {
+            let _one = super::super::super::host::GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let host = device(false).expect("SM 6.6 hardware required");
+            // SAFETY: query the live device's adapter only.
+            unsafe {
+                let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+                let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(host.device.GetAdapterLuid()).unwrap();
+                assert_eq!(adapter.GetDesc1().unwrap().VendorId, 0x10de, "NVIDIA required");
+            }
+            let mut body = vec![vop1(0x001, 5, vgpr(1))];
+            for _ in 0..128 {
+                body.push(vop2(0x07, 5, 5, 244)); // legacy multiply by 2.0
+                body.push(vop2(0x10, 5, 2, vgpr(5)));
+                body.push(vop2(0x0F, 5, 3, vgpr(5)));
+                body.extend(vop3_med3(5, vgpr(5), 243, 242));
+                body.push(vop2(0x07, 5, 5, vgpr(4)));
+            }
+            body.push(vop1(0x001, 0, vgpr(5)));
+            let prev_wave = lower::TEST_HOST_WAVE32.replace(Some(true));
+            let masks = [0u32, 1, 2, 4, 7];
+            let shaders: Vec<_> = masks.iter()
+                .map(|&mask| with_float_bits(mask, || build_valu_cs(&body)))
+                .collect();
+            lower::TEST_HOST_WAVE32.set(prev_wave);
+            let cases: Vec<[u32; 4]> = (0..128)
+                .map(|i| {
+                    let x = i as f32 / 128.0;
+                    [x - 0.5, -0.5 - x * 0.25, 0.5 + x * 0.25, -0.5 - x * 0.25].map(f32::to_bits)
+                }).collect();
+            let expected = run(&host, &shaders[0], &cases, None).expect("baseline readback");
+            eprintln!("round,mask,median_us,p95_us,dxil_bytes,dispatches");
+            // One warmup round; rotate order of the five variants.
+            for round in 0..=5 {
+                for j in 0..masks.len() {
+                    let k = (j + round) % masks.len();
+                    let mut times = Vec::new();
+                    let got = run_with_timestamps(&host, &shaders[k], &cases, None, Some(&mut times))
+                        .expect("timestamp dispatch");
+                    assert_eq!(got.len(), expected.len());
+                    assert!(got.iter().zip(&expected).all(|(&a, &b)| bits_match_nan_aware(a, b)), "mask {} readback differs", masks[k]);
+                    assert_eq!(times.len(), cases.len());
+                    assert!(times.iter().all(|t| t.is_finite() && *t >= 0.0));
+                    times.sort_by(f64::total_cmp);
+                    let n = times.len();
+                    let median = (times[(n - 1) / 2] + times[n / 2]) * 0.5;
+                    let p95 = times[(95 * n).div_ceil(100) - 1];
+                    if round != 0 {
+                        eprintln!("{round},{},{median:.6},{p95:.6},{},{}", masks[k], shaders[k].dxil.len(), n);
                     }
                 }
             }
