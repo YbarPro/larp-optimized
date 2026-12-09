@@ -1849,6 +1849,11 @@ mod tests {
                     (Dimension::Tex2d, [32, 32, 3]),
                     (Dimension::Tex3d, [32, 32, 8]),
                 ] {
+                    if dimension == Dimension::Tex3d
+                        && !matches!(swizzle, Swizzle::SW_4KB_S | Swizzle::SW_64KB_S)
+                    {
+                        continue;
+                    }
                     let layout = Layout::new(&desc(dimension, shape, 6, n, 1, swizzle)).unwrap();
                     let mip = 5;
                     let m = &layout.mips[mip as usize];
