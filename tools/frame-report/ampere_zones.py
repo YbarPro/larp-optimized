@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 from collections import defaultdict
 
+from frame_report import timestamp
+
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 HEADER = re.compile(
     r"the card's time by what ran \(LARP_CARD_TIMES\), per frame over (\d+) frames: "
@@ -25,7 +27,7 @@ NAMES = {
 }
 
 
-def summarize(lines):
+def summarize(lines, start=None, end=None):
     samples = defaultdict(list)
     windows = 0
     frames_total = 0
@@ -34,6 +36,10 @@ def summarize(lines):
         head = HEADER.search(line)
         if not head:
             continue
+        if start is not None or end is not None:
+            instant = timestamp(line.split(maxsplit=1)[0])
+            if (start is not None and instant < start) or (end is not None and instant >= end):
+                continue
         frames = int(head[1])
         if frames <= 0:
             continue
@@ -89,6 +95,12 @@ def self_test():
     assert out["metrics"]["fsr_fg_compute"]["coverage_percent"] == 25.0
     assert "secret" not in json.dumps(out)
     assert summarize(["no timing here"])["status"] == "no_card_times"
+    timed = ["2026-01-01T10:00:00Z " + a, "2026-01-01T10:01:00Z " + b]
+    selected = summarize(timed, timestamp("2026-01-01T11:00:30+01:00"), timestamp("2026-01-01T10:02:00Z"))
+    assert selected["windows"] == 1 and selected["frames"] == 300
+    assert selected["metrics"]["dlss_graphics"]["weighted_mean"] == 3.0
+    assert "fsr_fg_compute" not in selected["metrics"]
+    assert summarize(timed, end=timestamp("2026-01-01T10:00:00Z"))["windows"] == 0
     print("self-test: ok")
 
 
@@ -96,6 +108,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", nargs="?", type=Path)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--start", help="inclusive ISO timestamp with explicit UTC offset")
+    parser.add_argument("--end", help="exclusive ISO timestamp with explicit UTC offset")
     args = parser.parse_args()
     if args.self_test:
         self_test()
@@ -103,10 +117,16 @@ def main():
     if args.log is None:
         parser.error("log required")
     try:
+        start = timestamp(args.start) if args.start else None
+        end = timestamp(args.end) if args.end else None
+        if start is not None and end is not None and start >= end:
+            parser.error("start must be earlier than end")
         with args.log.open(encoding="utf-8-sig", errors="replace") as stream:
-            result = summarize(stream)
+            result = summarize(stream, start, end)
     except OSError:
         parser.exit(2, "Could not read log.\n")
+    except ValueError:
+        parser.exit(2, "Invalid timestamp in arguments or log.\n")
     print(json.dumps(result, indent=2))
     return 0 if result["windows"] else 2
 
