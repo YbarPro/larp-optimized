@@ -6362,13 +6362,52 @@ fn clone_step_shadow(runs: &[&HostList], list: usize, step_idx: usize) -> Option
     }
 }
 
-/// Index live flight owners by their Arc identity. The index keeps one
-/// strong reference per distinct owner, just like the former linear list.
-fn remember_card_owner<T>(
-    owners: &mut FastMap<usize, std::sync::Arc<T>>,
-    owner: &std::sync::Arc<T>,
-) {
-    owners.entry(std::sync::Arc::as_ptr(owner) as usize).or_insert_with(|| owner.clone());
+/// Keep the cheap linear representation for small submissions. Promote
+/// once, when the number of distinct owners exceeds the measured small-set
+/// range. Moving the Arcs preserves identity and one strong reference per owner.
+const CARD_OWNER_LINEAR_LIMIT: usize = 16;
+
+enum CardOwners<T> {
+    Small(Vec<(usize, std::sync::Arc<T>)>),
+    Large(FastMap<usize, std::sync::Arc<T>>),
+}
+
+impl<T> Default for CardOwners<T> {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl<T> CardOwners<T> {
+    fn remember(&mut self, owner: &std::sync::Arc<T>) {
+        let key = std::sync::Arc::as_ptr(owner) as usize;
+        match self {
+            Self::Small(entries) => {
+                if entries.iter().any(|entry| entry.0 == key) {
+                    return;
+                }
+                if entries.len() < CARD_OWNER_LINEAR_LIMIT {
+                    entries.push((key, owner.clone()));
+                    return;
+                }
+                let mut index = FastMap::default();
+                index.reserve(CARD_OWNER_LINEAR_LIMIT * 2);
+                index.extend(std::mem::take(entries));
+                index.insert(key, owner.clone());
+                *self = Self::Large(index);
+            }
+            Self::Large(index) => {
+                index.entry(key).or_insert_with(|| owner.clone());
+            }
+        }
+    }
+
+    fn get(&self, key: &usize) -> Option<&std::sync::Arc<T>> {
+        match self {
+            Self::Small(entries) => entries.iter().find(|entry| entry.0 == *key).map(|entry| &entry.1),
+            Self::Large(index) => index.get(key),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6378,26 +6417,27 @@ mod card_owner_index_tests {
 
     #[test]
     fn card_owner_index_preserves_identity_and_lifetime() {
-        let a = Arc::new(42u32);
-        let b = Arc::new(42u32);
-        let a_key = Arc::as_ptr(&a) as usize;
-        let b_key = Arc::as_ptr(&b) as usize;
-        let mut owners = FastMap::default();
-        for owner in [&a, &b, &a, &b] {
-            remember_card_owner(&mut owners, owner);
+        let objects: Vec<_> = (0..=CARD_OWNER_LINEAR_LIMIT).map(|_| Arc::new(42u32)).collect();
+        let mut owners = CardOwners::default();
+        for object in &objects[..CARD_OWNER_LINEAR_LIMIT] {
+            owners.remember(object);
+            owners.remember(object);
         }
-        assert_eq!(owners.len(), 2);
-        assert!(Arc::ptr_eq(&owners[&a_key], &a));
-        assert!(Arc::ptr_eq(&owners[&b_key], &b));
-        assert_eq!(Arc::strong_count(&a), 2);
-        assert_eq!(Arc::strong_count(&b), 2);
-        let weak = Arc::downgrade(&a);
-        drop(a);
-        assert!(weak.upgrade().is_some());
+        assert!(matches!(&owners, CardOwners::Small(entries) if entries.len() == CARD_OWNER_LINEAR_LIMIT));
+        let last = objects.last().unwrap();
+        owners.remember(last);
+        owners.remember(last);
+        assert!(matches!(&owners, CardOwners::Large(index) if index.len() == objects.len()));
+        for object in &objects {
+            assert!(Arc::ptr_eq(owners.get(&(Arc::as_ptr(object) as usize)).unwrap(), object));
+            assert_eq!(Arc::strong_count(object), 2);
+        }
         assert!(owners.get(&0).is_none());
+        let weak = Arc::downgrade(&objects[0]);
+        drop(objects);
+        assert!(weak.upgrade().is_some());
         drop(owners);
         assert!(weak.upgrade().is_none());
-        assert_eq!(Arc::strong_count(&b), 1);
     }
 
     #[test]
@@ -6405,54 +6445,70 @@ mod card_owner_index_tests {
     fn benchmark_card_owner_index() {
         use std::{hint::black_box, time::Instant};
 
-        // Same input, insertion and lookup work for both implementations.
-        // Include small owner sets to detect a hash-table overhead regression.
-        for count in [4usize, 16, 64, 256] {
+        // Same input, insertion and lookup work for all implementations.
+        // Include the promotion boundary and small sets.
+        for count in [4usize, 16, 17, 24, 32, 64, 256] {
             let objects: Vec<_> = (0..count).map(Arc::new).collect();
             let input: Vec<_> = (0..count * 4).map(|i| &objects[i % count]).collect();
             let keys: Vec<_> = input.iter().map(|p| Arc::as_ptr(*p) as usize).collect();
-            let mut old_us = Vec::new();
-            let mut new_us = Vec::new();
+            let mut timings: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::new());
             for round in 0..9 {
-                for mode in [round % 2, 1 - round % 2] {
+                for j in 0..3 {
+                    let mode = (j + round) % 3;
                     let start = Instant::now();
                     let mut sum = 0usize;
                     for _ in 0..256 {
-                        if mode == 0 {
-                            let mut owners: Vec<(usize, Arc<usize>)> = Vec::new();
-                            for &owner in &input {
-                                let key = Arc::as_ptr(owner) as usize;
-                                if !owners.iter().any(|o| o.0 == key) {
-                                    owners.push((key, owner.clone()));
+                        match mode {
+                            0 => {
+                                let mut owners: Vec<(usize, Arc<usize>)> = Vec::new();
+                                for &owner in &input {
+                                    let key = Arc::as_ptr(owner) as usize;
+                                    if !owners.iter().any(|o| o.0 == key) {
+                                        owners.push((key, owner.clone()));
+                                    }
+                                }
+                                for &key in &keys {
+                                    let owner = owners.iter().find(|o| o.0 == key).unwrap().1.clone();
+                                    sum = sum.wrapping_add(*black_box(owner));
                                 }
                             }
-                            for &key in &keys {
-                                let owner = owners.iter().find(|o| o.0 == key).unwrap().1.clone();
-                                sum = sum.wrapping_add(*black_box(owner));
+                            1 => {
+                                let mut owners = FastMap::default();
+                                for &owner in &input {
+                                    owners.entry(Arc::as_ptr(owner) as usize).or_insert_with(|| owner.clone());
+                                }
+                                for &key in &keys {
+                                    let owner = owners.get(&key).unwrap().clone();
+                                    sum = sum.wrapping_add(*black_box(owner));
+                                }
                             }
-                        } else {
-                            let mut owners = FastMap::default();
-                            for &owner in &input {
-                                remember_card_owner(&mut owners, owner);
-                            }
-                            for &key in &keys {
-                                let owner = owners.get(&key).unwrap().clone();
-                                sum = sum.wrapping_add(*black_box(owner));
+                            _ => {
+                                let mut owners = CardOwners::default();
+                                for &owner in &input {
+                                    owners.remember(owner);
+                                }
+                                for &key in &keys {
+                                    let owner = owners.get(&key).unwrap().clone();
+                                    sum = sum.wrapping_add(*black_box(owner));
+                                }
                             }
                         }
                     }
                     let elapsed = start.elapsed().as_secs_f64() * 1_000_000.0;
                     assert_eq!(sum, 256 * 4 * (0..count).sum::<usize>());
                     if round != 0 {
-                        if mode == 0 { old_us.push(elapsed); } else { new_us.push(elapsed); }
+                        timings[mode].push(elapsed);
                     }
                 }
             }
-            old_us.sort_by(f64::total_cmp);
-            new_us.sort_by(f64::total_cmp);
+            for v in &mut timings {
+                v.sort_by(f64::total_cmp);
+            }
             let median = |v: &[f64]| (v[3] + v[4]) * 0.5;
-            eprintln!("owners={count}, old_us={:.3}, indexed_us={:.3}, speedup={:.3}",
-                median(&old_us), median(&new_us), median(&old_us) / median(&new_us));
+            let old = median(&timings[0]);
+            let indexed = median(&timings[1]);
+            let hybrid = median(&timings[2]);
+            eprintln!("owners={count}, old_us={old:.3}, indexed_us={indexed:.3}, hybrid_us={hybrid:.3}, speedup={:.3}", old / hybrid);
         }
     }
 }
@@ -6476,14 +6532,14 @@ fn plan_card_order(runs: &[&HostList]) {
         if line.written.is_empty() {
             return;
         }
-        let mut owners = FastMap::default();
+        let mut owners = CardOwners::default();
         // Only the card refresh path consults this index.
         if card && refresh_late() {
             for item in &line.line {
                 if let Late::Run(flight) = item {
                     // (Closed ranges count as the copy's they came from.)
                     for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
-                        remember_card_owner(&mut owners, shadow);
+                        owners.remember(shadow);
                     }
                 }
             }
