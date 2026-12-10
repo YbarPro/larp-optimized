@@ -6362,6 +6362,101 @@ fn clone_step_shadow(runs: &[&HostList], list: usize, step_idx: usize) -> Option
     }
 }
 
+/// Index live flight owners by their Arc identity. The index keeps one
+/// strong reference per distinct owner, just like the former linear list.
+fn remember_card_owner<T>(
+    owners: &mut FastMap<usize, std::sync::Arc<T>>,
+    owner: &std::sync::Arc<T>,
+) {
+    owners.entry(std::sync::Arc::as_ptr(owner) as usize).or_insert_with(|| owner.clone());
+}
+
+#[cfg(test)]
+mod card_owner_index_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn card_owner_index_preserves_identity_and_lifetime() {
+        let a = Arc::new(42u32);
+        let b = Arc::new(42u32);
+        let a_key = Arc::as_ptr(&a) as usize;
+        let b_key = Arc::as_ptr(&b) as usize;
+        let mut owners = FastMap::default();
+        for owner in [&a, &b, &a, &b] {
+            remember_card_owner(&mut owners, owner);
+        }
+        assert_eq!(owners.len(), 2);
+        assert!(Arc::ptr_eq(&owners[&a_key], &a));
+        assert!(Arc::ptr_eq(&owners[&b_key], &b));
+        assert_eq!(Arc::strong_count(&a), 2);
+        assert_eq!(Arc::strong_count(&b), 2);
+        let weak = Arc::downgrade(&a);
+        drop(a);
+        assert!(weak.upgrade().is_some());
+        assert!(owners.get(&0).is_none());
+        drop(owners);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&b), 1);
+    }
+
+    #[test]
+    #[ignore = "manual CPU benchmark for flight owner indexing"]
+    fn benchmark_card_owner_index() {
+        use std::{hint::black_box, time::Instant};
+
+        // Same input, insertion and lookup work for both implementations.
+        // Include small owner sets to detect a hash-table overhead regression.
+        for count in [4usize, 16, 64, 256] {
+            let objects: Vec<_> = (0..count).map(Arc::new).collect();
+            let input: Vec<_> = (0..count * 4).map(|i| &objects[i % count]).collect();
+            let keys: Vec<_> = input.iter().map(|p| Arc::as_ptr(*p) as usize).collect();
+            let mut old_us = Vec::new();
+            let mut new_us = Vec::new();
+            for round in 0..9 {
+                for mode in [round % 2, 1 - round % 2] {
+                    let start = Instant::now();
+                    let mut sum = 0usize;
+                    for _ in 0..256 {
+                        if mode == 0 {
+                            let mut owners: Vec<(usize, Arc<usize>)> = Vec::new();
+                            for &owner in &input {
+                                let key = Arc::as_ptr(owner) as usize;
+                                if !owners.iter().any(|o| o.0 == key) {
+                                    owners.push((key, owner.clone()));
+                                }
+                            }
+                            for &key in &keys {
+                                let owner = owners.iter().find(|o| o.0 == key).unwrap().1.clone();
+                                sum = sum.wrapping_add(*black_box(owner));
+                            }
+                        } else {
+                            let mut owners = FastMap::default();
+                            for &owner in &input {
+                                remember_card_owner(&mut owners, owner);
+                            }
+                            for &key in &keys {
+                                let owner = owners.get(&key).unwrap().clone();
+                                sum = sum.wrapping_add(*black_box(owner));
+                            }
+                        }
+                    }
+                    let elapsed = start.elapsed().as_secs_f64() * 1_000_000.0;
+                    assert_eq!(sum, 256 * 4 * (0..count).sum::<usize>());
+                    if round != 0 {
+                        if mode == 0 { old_us.push(elapsed); } else { new_us.push(elapsed); }
+                    }
+                }
+            }
+            old_us.sort_by(f64::total_cmp);
+            new_us.sort_by(f64::total_cmp);
+            let median = |v: &[f64]| (v[3] + v[4]) * 0.5;
+            eprintln!("owners={count}, old_us={:.3}, indexed_us={:.3}, speedup={:.3}",
+                median(&old_us), median(&new_us), median(&old_us) / median(&new_us));
+        }
+    }
+}
+
 /// Before a submission sent ahead is checked against the flights: which of
 /// its steps the card can do in queue order instead ([`copy_late`],
 /// [`refresh_late`]); and, with [`fill_late`], counts its fills that meet
@@ -6381,14 +6476,14 @@ fn plan_card_order(runs: &[&HostList]) {
         if line.written.is_empty() {
             return;
         }
-        let mut owners: Vec<(usize, Arc<crate::shadow::Shadow>)> = Vec::new();
-        for item in &line.line {
-            if let Late::Run(flight) = item {
-                // (Closed ranges count as the copy's they came from.)
-                for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
-                    let key = Arc::as_ptr(shadow) as usize;
-                    if !owners.iter().any(|o| o.0 == key) {
-                        owners.push((key, shadow.clone()));
+        let mut owners = FastMap::default();
+        // Only the card refresh path consults this index.
+        if card && refresh_late() {
+            for item in &line.line {
+                if let Late::Run(flight) = item {
+                    // (Closed ranges count as the copy's they came from.)
+                    for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
+                        remember_card_owner(&mut owners, shadow);
                     }
                 }
             }
@@ -6622,7 +6717,7 @@ fn plan_card_order(runs: &[&HostList]) {
                         if by_copy.iter().any(|&(p, c, d)| p != o && c < b && a < d) {
                             return Err("two copies' shaders write the same bytes");
                         }
-                        let source = owners.iter().find(|w| w.0 == o).map(|w| w.1.clone()).ok_or("the writing flight is being landed")?;
+                        let source = owners.get(&o).cloned().ok_or("the writing flight is being landed")?;
                         if !usable(&source, a, b - a) || !usable(&copy, a, b - a) {
                             return Err("the fed heap's copy, or too short");
                         }
